@@ -1,0 +1,102 @@
+name: Backup Deployed CloudHub 1.0 JAR
+description: Downloads the currently deployed CloudHub 1.0 JAR and saves it as a GitHub Actions artifact
+
+inputs:
+  app-name:
+    description: CloudHub application name
+    required: true
+  environment:
+    description: Environment label used in the artifact name
+    required: true
+  org-id:
+    description: Anypoint organization ID
+    required: true
+  environment-id:
+    description: Anypoint environment ID
+    required: true
+  client-id:
+    description: Anypoint Connected App client ID
+    required: true
+  client-secret:
+    description: Anypoint Connected App client secret
+    required: true
+  retention-days:
+    description: Number of days to retain the artifact
+    required: false
+    default: '15'
+
+outputs:
+  file-name:
+    description: Downloaded JAR filename; empty when backup is skipped
+    value: ${{ steps.download.outputs.file_name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download currently deployed JAR
+      id: download
+      shell: bash
+      env:
+        APP_NAME: ${{ inputs.app-name }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        ENVIRONMENT_ID: ${{ inputs.environment-id }}
+        ORG_ID: ${{ inputs.org-id }}
+        CLIENT_ID: ${{ inputs.client-id }}
+        CLIENT_SECRET: ${{ inputs.client-secret }}
+      run: |
+        set -euo pipefail
+
+        TOKEN=$(jq -n --arg id "$CLIENT_ID" --arg secret "$CLIENT_SECRET" \
+            '{client_id: $id, client_secret: $secret, grant_type: "client_credentials"}' \
+          | curl -sSf --location 'https://anypoint.mulesoft.com/accounts/api/v2/oauth2/token' \
+              -H 'Content-Type: application/json' --data @- \
+          | jq -r '.access_token // empty') || TOKEN=""
+        if [[ -z "$TOKEN" ]]; then
+          echo "::warning::Could not get an Anypoint access token; skipping JAR backup."
+          exit 0
+        fi
+        echo "::add-mask::$TOKEN"
+
+        APP_JSON=$(curl -sSf --location \
+          "https://anypoint.mulesoft.com/cloudhub/api/applications/${APP_NAME}" \
+          -H "Authorization: Bearer $TOKEN" \
+          -H "X-ANYPNT-ENV-ID: $ENVIRONMENT_ID" \
+          -H "X-ANYPNT-ORG-ID: $ORG_ID") || {
+            echo "::warning::Application '$APP_NAME' was not found or accessible; skipping JAR backup."
+            exit 0
+          }
+
+        FILE_NAME=$(jq -r '.fileName // .filename // empty' <<< "$APP_JSON")
+        if [[ -z "$FILE_NAME" ]]; then
+          echo "::warning::No deployed JAR filename was returned; skipping JAR backup."
+          exit 0
+        fi
+        if [[ "$FILE_NAME" != "$(basename -- "$FILE_NAME")" ]]; then
+          echo "::warning::The returned JAR filename is not a plain filename; skipping JAR backup."
+          exit 0
+        fi
+
+        mkdir -p backup
+        if ! curl -sSfL \
+          -o "backup/$FILE_NAME" \
+          "https://anypoint.mulesoft.com/cloudhub/api/organizations/${ORG_ID}/environments/${ENVIRONMENT_ID}/applications/${APP_NAME}/download/${FILE_NAME}" \
+          -H "Authorization: Bearer $TOKEN"; then
+          echo "::warning::Could not download the deployed JAR; skipping artifact upload."
+          exit 0
+        fi
+
+        if ! unzip -tq "backup/$FILE_NAME" > /dev/null; then
+          echo "::warning::Downloaded file is not a valid archive; skipping artifact upload."
+          exit 0
+        fi
+
+        echo "file_name=$FILE_NAME" >> "$GITHUB_OUTPUT"
+
+    - name: Upload rollback JAR artifact
+      if: ${{ steps.download.outputs.file_name != '' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.app-name }}-${{ inputs.environment }}-rollback-jar-${{ github.run_number }}
+        path: backup/${{ steps.download.outputs.file_name }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: warn
